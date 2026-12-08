@@ -60,6 +60,9 @@ sudo zypper install bubblewrap coreutils findutils sed dbus-1
 # Alpine (script-wise; the AppImage is glibc-based and likely won't run)
 sudo apk add bubblewrap dbus
 
+# Not required:
+[bash, Java, FUSE, flatpak/firejail, root, systemd (a private dbus-run-session works without it), or squashfs-tools.]
+
 Quick self-check:
 
 ```bash
@@ -68,7 +71,3 @@ for c in sh bwrap id stat sed find env timeout dbus-run-session; do
 done
 bwrap --version
 sysctl user.max_user_namespaces
-```bash
-
-# Not required:
-[bash, Java, FUSE, flatpak/firejail, root, systemd (a private dbus-run-session works without it), or squashfs-tools.]
