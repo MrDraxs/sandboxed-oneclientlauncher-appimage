@@ -27,8 +27,6 @@
 # If no AppImage is configured, the launcher looks in ~/.local/bin and then
 # searches the home and common install dirs, caching the hit as the symlink
 # ~/.local/bin/oneclient-sandbox.AppImage.
-#
-# License: MIT
 
 set -eu
 
