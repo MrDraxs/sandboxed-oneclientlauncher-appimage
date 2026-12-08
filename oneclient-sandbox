@@ -1,0 +1,372 @@
+#!/bin/sh
+# oneclient-sandbox - launch the OneClient AppImage inside a bubblewrap sandbox.
+#
+# Written for POSIX sh, so it runs under dash, busybox ash, bash, ksh and
+# friends.  No bash-only syntax is used.
+#
+# The launcher and every Minecraft instance it starts get:
+#   * a private, persistent $HOME (~/.local/share/oneclient-sandbox/home)
+#     which also holds OneClient's data (instances, mods, accounts, Java)
+#   * a read-only system (/usr, /etc, /opt, /sys)
+#   * network, GPU, X11/Wayland and audio access; nothing else from your session
+#
+# The AppImage is unpacked once per version into
+# ~/.local/share/oneclient-sandbox/app and run from there, so no FUSE is
+# needed inside the sandbox and the AppImage itself stays read-only.
+#
+# Environment overrides:
+#   ONECLIENT_APPIMAGE            path to the OneClient AppImage
+#   ONECLIENT_SANDBOX_ROOT        directory holding app/ and home/
+#   ONECLIENT_SANDBOX_ALLOW_DBUS  set to 1 to expose the host session bus
+#                                 (needed for the panel tray icon, but it lets the
+#                                 launcher talk to every other desktop service)
+#
+# The AppImage path can also be written to
+# ~/.config/oneclient-sandbox/appimage (one path per line, ~ is allowed).
+# That is what desktop-menu launches use, since they get no shell environment.
+# If no AppImage is configured, the launcher looks in ~/.local/bin and then
+# searches the home and common install dirs, caching the hit as the symlink
+# ~/.local/bin/oneclient-sandbox.AppImage.
+#
+# License: MIT
+
+set -eu
+
+PROG=${0##*/}
+uid_n=$(id -u)
+
+msg() { printf '%s: %s\n' "$PROG" "$*" >&2; }
+die() { msg "$*"; exit 1; }
+
+host_home=${HOME:-}
+if [ -z "$host_home" ] && command -v getent >/dev/null 2>&1; then
+    host_home=$(getent passwd "$uid_n" | cut -d: -f6)
+fi
+[ -n "$host_home" ] || die "cannot determine the home directory (HOME is unset)"
+
+data_root=${ONECLIENT_SANDBOX_ROOT:-${XDG_DATA_HOME:-$host_home/.local/share}/oneclient-sandbox}
+host_data_home=${XDG_DATA_HOME:-$host_home/.local/share}
+app_dir=$data_root/app
+sandbox_home=$data_root/home
+stamp_file=$data_root/app.stamp
+runtime_dir=${XDG_RUNTIME_DIR:-/run/user/$uid_n}
+xauthority=${XAUTHORITY:-$host_home/.Xauthority}
+
+# --- locate the AppImage ---------------------------------------------------
+# Order:
+#   1. ONECLIENT_APPIMAGE (terminal override)
+#   2. ~/.config/oneclient-sandbox/appimage (explicit override for menu
+#      launches, which get no shell environment)
+#   3. the newest oneclient*.AppImage in ~/.local/bin (this also covers the
+#      discovery cache symlink below)
+#   4. a find across the home and usual install locations; its result is
+#      cached as ~/.local/bin/oneclient-sandbox.AppImage
+appimage=${ONECLIENT_APPIMAGE:-}
+config_file=${XDG_CONFIG_HOME:-$host_home/.config}/oneclient-sandbox/appimage
+cache_link=$host_home/.local/bin/oneclient-sandbox.AppImage
+
+if [ -z "$appimage" ] && [ -f "$config_file" ]; then
+    line=""
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line%%#*}
+        line=${line#"${line%%[![:space:]]*}"}
+        line=${line%"${line##*[![:space:]]}"}
+        [ -n "$line" ] || continue
+        appimage=$line
+        break
+    done < "$config_file"
+fi
+case $appimage in
+    "~/"*) appimage=$host_home/${appimage#"~/"} ;;
+    "~")   appimage=$host_home ;;
+esac
+
+newest_appimage() (
+    dir=$1
+    newest=""
+    for candidate in "$dir"/oneclient*.AppImage "$dir"/oneclient*.appimage; do
+        [ -f "$candidate" ] || continue
+        # The discovery cache is only a fallback; prefer a real file.
+        if [ "$candidate" = "$cache_link" ]; then
+            continue
+        fi
+        if [ -z "$newest" ] || [ "$candidate" -nt "$newest" ]; then
+            newest=$candidate
+        fi
+    done
+    if [ -z "$newest" ] && [ -f "$cache_link" ]; then
+        newest=$cache_link
+    fi
+    printf '%s' "$newest"
+)
+
+if [ -z "$appimage" ]; then
+    appimage=$(newest_appimage "$host_home/.local/bin")
+fi
+
+find_appimage() (
+    tmp=${TMPDIR:-/tmp}/oneclient-find.$$
+    newest=""
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 45 find "$host_home" /opt /usr/local /srv /mnt /media /run/media \
+            \( -path "$data_root" -o -name .cache -o -name .git -o -name node_modules \
+               -o -name Trash -o -name snap -o -name .steam -o -name Steam \) -prune -o \
+            -type f -iname 'oneclient*.appimage' -print >"$tmp" 2>/dev/null || true
+    else
+        find "$host_home" /opt /usr/local /srv /mnt /media /run/media \
+            \( -path "$data_root" -o -name .cache -o -name .git -o -name node_modules \
+               -o -name Trash -o -name snap -o -name .steam -o -name Steam \) -prune -o \
+            -type f -iname 'oneclient*.appimage' -print >"$tmp" 2>/dev/null || true
+    fi
+    f=""
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        if [ -z "$newest" ] || [ "$f" -nt "$newest" ]; then
+            newest=$f
+        fi
+    done <"$tmp"
+    rm -f "$tmp"
+    printf '%s' "$newest"
+)
+
+if [ -z "$appimage" ]; then
+    found=$(find_appimage)
+    if [ -n "$found" ]; then
+        appimage=$found
+        msg "found AppImage at $appimage"
+        if mkdir -p "$host_home/.local/bin" 2>/dev/null; then
+            ln -sfn "$appimage" "$cache_link" 2>/dev/null || true
+        fi
+    fi
+fi
+
+[ -n "$appimage" ] ||
+    die "OneClient AppImage not found (checked ~/.local/bin and common locations); set ONECLIENT_APPIMAGE or edit $config_file"
+[ -f "$appimage" ] ||
+    die "OneClient AppImage not found: $appimage (set ONECLIENT_APPIMAGE or edit $config_file)"
+[ -x "$appimage" ] ||
+    die "OneClient AppImage is not executable: $appimage"
+
+command -v bwrap >/dev/null 2>&1 ||
+    die "bubblewrap (bwrap) not found; install it with your package manager (e.g. pacman -S bubblewrap, apt install bubblewrap, dnf install bubblewrap)"
+
+mkdir -p "$data_root" "$sandbox_home" "$sandbox_home/.local/share"
+
+# --- unpack the AppImage when it changes ----------------------------------
+stamp=$(stat -Lc '%s %Y %i' "$appimage")
+if [ ! -x "$app_dir/AppRun" ] || [ ! -f "$stamp_file" ] ||
+   [ "$(cat "$stamp_file")" != "$stamp" ]; then
+    msg "unpacking $(basename "$appimage")"
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/oneclient-extract.XXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    ( cd "$tmp" && "$appimage" --appimage-extract >/dev/null )
+    rm -rf "$app_dir.new"
+    mv "$tmp/squashfs-root" "$app_dir.new"
+    rm -rf "$app_dir"
+    mv "$app_dir.new" "$app_dir"
+    printf '%s\n' "$stamp" > "$stamp_file"
+    rm -rf "$tmp"
+    trap - EXIT
+fi
+
+# --- build the sandbox ----------------------------------------------------
+# The launcher's own arguments (e.g. oneclient:// URLs from the handler) have
+# to survive while the bwrap command line is built in the positional
+# parameters.  They are parked one per line; arguments never contain a
+# newline in practice.
+args_file=${TMPDIR:-/tmp}/oneclient-sandbox-args.$$
+trap 'rm -f "$args_file"' EXIT HUP INT TERM
+: >"$args_file"
+for arg in "$@"; do
+    printf '%s\n' "$arg" >>"$args_file"
+done
+
+set -- bwrap \
+    --unshare-user --unshare-pid --unshare-uts --unshare-cgroup-try \
+    --die-with-parent --new-session --clearenv \
+    --cap-drop ALL \
+    --share-net \
+    --chdir "$host_home" \
+    --ro-bind /usr /usr
+
+for d in bin sbin lib lib64 lib32; do
+    [ -e "/$d" ] || continue
+    if [ -L "/$d" ]; then
+        set -- "$@" --symlink "$(readlink "/$d")" "/$d"
+    else
+        set -- "$@" --ro-bind "/$d" "/$d"
+    fi
+done
+
+set -- "$@" \
+    --ro-bind /etc /etc \
+    --ro-bind-try /opt /opt \
+    --ro-bind-try /sys /sys \
+    --proc /proc \
+    --dev /dev \
+    --perms 1777 --tmpfs /dev/shm
+
+for dev in /dev/dri /dev/snd /dev/ntsync /dev/nvidia*; do
+    if [ -e "$dev" ]; then
+        set -- "$@" --dev-bind "$dev" "$dev"
+    fi
+done
+
+# Controllers/keyboards are only exposed on request (input devices can be
+# used to snoop on the whole session).
+if [ "${ONECLIENT_SANDBOX_ALLOW_INPUT:-0}" = 1 ]; then
+    set -- "$@" --dev-bind-try /dev/input /dev/input
+    set -- "$@" --dev-bind-try /dev/uinput /dev/uinput
+    set -- "$@" --dev-bind-try /dev/bus/usb /dev/bus/usb
+fi
+
+# --- display sockets ------------------------------------------------------
+wl_socket=""
+if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    case $WAYLAND_DISPLAY in
+        /*) wl_socket=$WAYLAND_DISPLAY ;;
+        *)  wl_socket=$runtime_dir/$WAYLAND_DISPLAY ;;
+    esac
+    [ -S "$wl_socket" ] || wl_socket=""
+fi
+
+set -- "$@" \
+    --tmpfs /tmp \
+    --ro-bind-try /tmp/.X11-unix /tmp/.X11-unix \
+    --tmpfs /run --perms 0700 --dir "$runtime_dir"
+# Must come after the /run tmpfs, otherwise the tmpfs hides the socket.
+if [ -n "$wl_socket" ]; then
+    set -- "$@" --ro-bind "$wl_socket" "$wl_socket"
+fi
+set -- "$@" --ro-bind-try /run/udev /run/udev
+set -- "$@" --tmpfs /var --symlink ../run /var/run
+set -- "$@" --ro-bind-try /var/lib/dbus/machine-id /var/lib/dbus/machine-id
+set -- "$@" --ro-bind-try /run/systemd/resolve /run/systemd/resolve
+
+if [ -d "$runtime_dir/pulse" ]; then
+    set -- "$@" --ro-bind "$runtime_dir/pulse" "$runtime_dir/pulse"
+fi
+for sock in pipewire-0 pipewire-0-manager; do
+    if [ -S "$runtime_dir/$sock" ]; then
+        set -- "$@" --ro-bind "$runtime_dir/$sock" "$runtime_dir/$sock"
+    fi
+done
+if [ -S "$runtime_dir/discord-ipc-0" ]; then
+    set -- "$@" --ro-bind "$runtime_dir/discord-ipc-0" "$runtime_dir/discord-ipc-0"
+fi
+
+# Everything the launcher and its games write stays inside the sandbox home.
+set -- "$@" --bind "$sandbox_home" "$host_home"
+
+# The unpacked launcher and its files are read-only inside the sandbox.
+set -- "$@" --ro-bind "$app_dir" /run/oneclient/app
+if [ -f "$xauthority" ]; then
+    set -- "$@" --ro-bind "$xauthority" /run/oneclient/Xauthority
+fi
+
+# --- environment ----------------------------------------------------------
+# XDG_DATA_HOME points into the sandbox home (which is bind-mounted at
+# $host_home); a custom host value would be a path that does not exist here.
+set -- "$@" --setenv HOME "$host_home"
+set -- "$@" --setenv USER "$(id -un)"
+set -- "$@" --setenv LOGNAME "$(id -un)"
+set -- "$@" --setenv SHELL "${SHELL:-/bin/sh}"
+set -- "$@" --setenv PATH "/usr/local/bin:/usr/bin:/bin"
+set -- "$@" --setenv TMPDIR /tmp
+set -- "$@" --setenv XDG_RUNTIME_DIR "$runtime_dir"
+set -- "$@" --setenv XDG_DATA_HOME "$host_home/.local/share"
+set -- "$@" --setenv XDG_DATA_DIRS "/usr/local/share:/usr/share"
+set -- "$@" --setenv XDG_CONFIG_DIRS /etc/xdg
+set -- "$@" --setenv XDG_SESSION_TYPE "${XDG_SESSION_TYPE:-x11}"
+if [ -n "$wl_socket" ]; then
+    set -- "$@" --setenv WAYLAND_DISPLAY "$WAYLAND_DISPLAY"
+    set -- "$@" --setenv GDK_BACKEND "wayland,x11"
+else
+    set -- "$@" --setenv GDK_BACKEND x11
+fi
+
+if [ -f "$xauthority" ]; then
+    set -- "$@" --setenv XAUTHORITY /run/oneclient/Xauthority
+fi
+if [ -n "${DISPLAY:-}" ]; then
+    set -- "$@" --setenv DISPLAY "$DISPLAY"
+fi
+for var in TZ LANG LANGUAGE XDG_CURRENT_DESKTOP GTK_THEME GTK_IM_MODULE XMODIFIERS; do
+    eval "value=\${$var-}"
+    if [ -n "$value" ]; then
+        set -- "$@" --setenv "$var" "$value"
+    fi
+done
+
+# Locale details and the PulseAudio cookie are harmless to share.
+for var in $(env | sed -n 's/^\(LC_[A-Za-z0-9_]*\)=.*/\1/p'); do
+    eval "value=\${$var-}"
+    if [ -n "$value" ]; then
+        set -- "$@" --setenv "$var" "$value"
+    fi
+done
+if [ -d "$host_home/.config/pulse" ]; then
+    set -- "$@" --ro-bind "$host_home/.config/pulse" "$host_home/.config/pulse"
+fi
+
+# A private bus is enough for the launcher's tray icon (ksni only needs a bus
+# to connect to).  Exposing the real session bus is opt-in because it would
+# let the sandboxed launcher reach every other desktop service.
+use_host_bus=0
+if [ "${ONECLIENT_SANDBOX_ALLOW_DBUS:-0}" = 1 ] && [ -S "$runtime_dir/bus" ]; then
+    use_host_bus=1
+    set -- "$@" --ro-bind "$runtime_dir/bus" "$runtime_dir/bus"
+    set -- "$@" --setenv DBUS_SESSION_BUS_ADDRESS "unix:path=$runtime_dir/bus"
+fi
+
+dbus_runner=""
+if command -v dbus-run-session >/dev/null 2>&1; then
+    dbus_runner=$(command -v dbus-run-session)
+    # It must live where the sandbox can see it (see the /usr and /opt binds).
+    case $dbus_runner in
+        /usr/*|/opt/*) ;;
+        *) dbus_runner="" ;;
+    esac
+fi
+if [ "$use_host_bus" = 1 ]; then
+    :
+elif [ -n "$dbus_runner" ]; then
+    set -- "$@" "$dbus_runner" --
+fi
+
+# bwrap tears the whole sandbox down when its main process exits, which would
+# kill Minecraft if the launcher is closed while a game is running.  Run the
+# launcher as PID 1's child and keep the sandbox alive until no game JVM is
+# left, then exit with the launcher's status.
+supervisor='
+    any_java() {
+        for comm in /proc/[0-9]*/comm; do
+            [ -r "$comm" ] || continue
+            read -r name < "$comm" || continue
+            case $name in
+                java|javaw) return 0 ;;
+            esac
+        done
+        return 1
+    }
+    /run/oneclient/app/AppRun "$@"
+    status=$?
+    sleep 2
+    while any_java; do
+        sleep 2
+    done
+    exit "$status"
+'
+
+set -- "$@" /bin/sh -c "$supervisor" sh
+
+# Append the launcher's original arguments; inside the supervisor they become
+# $1, $2, ... and are handed to AppRun.
+arg=""
+while IFS= read -r arg || [ -n "$arg" ]; do
+    set -- "$@" "$arg"
+done <"$args_file"
+rm -f "$args_file"
+trap - EXIT HUP INT TERM
+
+exec "$@"
